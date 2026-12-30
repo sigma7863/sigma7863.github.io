@@ -6,6 +6,11 @@
 # `pull_request` workflows receive a read-only GITHUB_TOKEN. The job never
 # checks out or runs pull request code.
 #
+# Dependabot PRs in this repository target `master`. For `pull_request_target`
+# runs started by Dependabot, GitHub withholds Actions secrets only when the
+# pull request base ref itself was created by Dependabot. Actions secret
+# COPILOT_GITHUB_TOKEN is therefore available on the normal Dependabot runs.
+#
 # Copilot code review and Copilot cloud agent assignment require a user token
 # with Copilot access. If GITHUB_TOKEN cannot complete those steps, add a
 # fine-grained PAT as the Actions secret COPILOT_GITHUB_TOKEN with:
@@ -63,6 +68,7 @@ jobs:
           pr_json="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
           author="$(jq -r '.user.login' <<<"$pr_json")"
           state="$(jq -r '.state' <<<"$pr_json")"
+          head_sha="$(jq -r '.head.sha' <<<"$pr_json")"
 
           if [ "$author" != "dependabot[bot]" ]; then
             echo "Skipping #${PR_NUMBER}: author is ${author}, not dependabot[bot]."
@@ -86,42 +92,71 @@ jobs:
 
           has_login() {
             local json="$1"
-            local jq_expr="$2"
+            local array_key="$2"
             local login="$3"
-            jq -e --arg login "$login" "$jq_expr" <<<"$json" >/dev/null
+            jq -e --arg key "$array_key" --arg login "$login" '
+              [.[$key][]?.login]
+              | map(ascii_downcase)
+              | any(. == ($login | ascii_downcase))
+            ' <<<"$json" >/dev/null
+          }
+
+          wait_until() {
+            local attempts="$1"
+            shift
+            local i
+            for i in $(seq 1 "$attempts"); do
+              if "$@"; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
           }
 
           owner_review_present() {
             local current reviews
             current="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
-            if has_login "$current" '.requested_reviewers[].login' "$OWNER_LOGIN"; then
+            if has_login "$current" requested_reviewers "$OWNER_LOGIN"; then
               return 0
             fi
             reviews="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
-            jq -e --arg login "$OWNER_LOGIN" '
-              [.[] | .user.login] | any(. == $login)
+            jq -e --arg login "$OWNER_LOGIN" --arg sha "$head_sha" '
+              any(.[];
+                ((.user.login // "") | ascii_downcase) == ($login | ascii_downcase)
+                and .commit_id == $sha
+                and .state != "DISMISSED"
+              )
             ' <<<"$reviews" >/dev/null
+          }
+
+          owner_assignee_present() {
+            local current
+            current="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
+            has_login "$current" assignees "$OWNER_LOGIN"
           }
 
           request_owner_review() {
             if owner_review_present; then
-              echo "Review already requested from or submitted by ${OWNER_LOGIN}."
+              echo "Review already requested from or submitted by ${OWNER_LOGIN} on the current head."
               return 0
             fi
-            gh api --method POST "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" \
-              -f "reviewers[]=${OWNER_LOGIN}" >/dev/null
+            if ! gh api --method POST "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" \
+              -f "reviewers[]=${OWNER_LOGIN}" >/dev/null; then
+              return 1
+            fi
             echo "Requested review from ${OWNER_LOGIN}."
           }
 
           assign_owner() {
-            local current
-            current="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
-            if has_login "$current" '.assignees[].login' "$OWNER_LOGIN"; then
+            if owner_assignee_present; then
               echo "${OWNER_LOGIN} is already assigned."
               return 0
             fi
-            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/assignees" \
-              -f "assignees[]=${OWNER_LOGIN}" >/dev/null
+            if ! gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/assignees" \
+              -f "assignees[]=${OWNER_LOGIN}" >/dev/null; then
+              return 1
+            fi
             echo "Assigned ${OWNER_LOGIN}."
           }
 
@@ -136,16 +171,29 @@ jobs:
               return 0
             fi
             reviews="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
-            jq -e '
-              [.[] | .user.login]
-              | map(ascii_downcase)
-              | any(. == "copilot" or . == "copilot-pull-request-reviewer[bot]")
+            jq -e --arg sha "$head_sha" '
+              any(.[];
+                (((.user.login // "") | ascii_downcase) == "copilot"
+                  or ((.user.login // "") | ascii_downcase) == "copilot-pull-request-reviewer[bot]")
+                and .commit_id == $sha
+                and .state != "DISMISSED"
+              )
             ' <<<"$reviews" >/dev/null
+          }
+
+          copilot_assignee_present() {
+            local current
+            current="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
+            jq -e '
+              [.assignees[]?.login]
+              | map(ascii_downcase)
+              | any(. == "copilot" or . == "copilot-swe-agent[bot]" or . == "copilot-swe-agent")
+            ' <<<"$current" >/dev/null
           }
 
           request_copilot_review() {
             if copilot_review_present; then
-              echo "Copilot review is already requested or submitted."
+              echo "Copilot review is already requested or submitted on the current head."
               return 0
             fi
 
@@ -153,11 +201,13 @@ jobs:
               -H "X-GitHub-Api-Version: 2026-03-10" \
               "repos/${REPO}/pulls/${PR_NUMBER}/copilot-code-review" >/tmp/copilot-review.json 2>&1; then
               echo "Requested Copilot code review."
+              copilot_review_accepted=1
               return 0
             fi
 
             if grep -Eq '409|already pending' /tmp/copilot-review.json; then
               echo "Copilot code review is already pending."
+              copilot_review_accepted=1
               return 0
             fi
 
@@ -169,16 +219,12 @@ jobs:
               return 1
             fi
             echo "Requested review from Copilot via requested_reviewers."
+            copilot_review_accepted=1
           }
 
           assign_copilot() {
-            local current payload
-            current="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
-            if jq -e '
-              [.assignees[]?.login]
-              | map(ascii_downcase)
-              | any(. == "copilot" or . == "copilot-swe-agent[bot]" or . == "copilot-swe-agent")
-            ' <<<"$current" >/dev/null; then
+            local payload
+            if copilot_assignee_present; then
               echo "Copilot is already assigned."
               return 0
             fi
@@ -194,9 +240,11 @@ jobs:
               }
             }')"
 
-            GH_TOKEN="$copilot_token" gh api --method POST \
+            if ! GH_TOKEN="$copilot_token" gh api --method POST \
               "repos/${REPO}/issues/${PR_NUMBER}/assignees" \
-              --input - <<<"$payload" >/dev/null
+              --input - <<<"$payload" >/dev/null; then
+              return 1
+            fi
             echo "Assigned Copilot."
           }
 
@@ -204,6 +252,7 @@ jobs:
           assign_owner
 
           copilot_failed=0
+          copilot_review_accepted=0
           if ! request_copilot_review; then
             echo "::error::Failed to request a Copilot code review on #${PR_NUMBER}."
             copilot_failed=1
@@ -213,27 +262,23 @@ jobs:
             copilot_failed=1
           fi
 
-          sleep 3
-
-          final_issue="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
-
-          if ! owner_review_present; then
+          if ! wait_until 15 owner_review_present; then
             echo "::error::${OWNER_LOGIN} was not added as a reviewer on #${PR_NUMBER}."
             exit 1
           fi
-          if ! has_login "$final_issue" '.assignees[].login' "$OWNER_LOGIN"; then
+          if ! wait_until 15 owner_assignee_present; then
             echo "::error::${OWNER_LOGIN} was not added as an assignee on #${PR_NUMBER}."
             exit 1
           fi
-          if ! copilot_review_present; then
-            echo "::error::Copilot was not added as a reviewer on #${PR_NUMBER}."
-            copilot_failed=1
+          if ! wait_until 15 copilot_review_present; then
+            if [ "$copilot_review_accepted" -eq 1 ]; then
+              echo "Copilot review request was accepted, but the reviewer is not visible yet."
+            else
+              echo "::error::Copilot was not added as a reviewer on #${PR_NUMBER}."
+              copilot_failed=1
+            fi
           fi
-          if ! jq -e '
-            [.assignees[]?.login]
-            | map(ascii_downcase)
-            | any(. == "copilot" or . == "copilot-swe-agent[bot]" or . == "copilot-swe-agent")
-          ' <<<"$final_issue" >/dev/null; then
+          if ! wait_until 15 copilot_assignee_present; then
             echo "::error::Copilot was not added as an assignee on #${PR_NUMBER}."
             copilot_failed=1
           fi
