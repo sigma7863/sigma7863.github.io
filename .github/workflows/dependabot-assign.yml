@@ -1,0 +1,246 @@
+# Assign the repository owner and GitHub Copilot on Dependabot pull requests,
+# and request reviews from both.
+#
+# Dependabot's `reviewers` option was removed, so this workflow requests
+# reviewers. `pull_request_target` is used because Dependabot-triggered
+# `pull_request` workflows receive a read-only GITHUB_TOKEN. The job never
+# checks out or runs pull request code.
+#
+# Copilot code review and Copilot cloud agent assignment require a user token
+# with Copilot access. If GITHUB_TOKEN cannot complete those steps, add a
+# fine-grained PAT as the Actions secret COPILOT_GITHUB_TOKEN with:
+#   Pull requests: Read and write
+#   Issues: Read and write
+#   Contents: Read and write
+#   Actions: Read and write
+#   Metadata: Read
+name: Dependabot reviewers and assignees
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+  workflow_dispatch:
+    inputs:
+      pull_number:
+        description: Dependabot pull request number
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  assign:
+    name: Assign reviewers and assignees
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Assign reviewers and assignees
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER_LOGIN: ${{ github.repository_owner }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull_number }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid pull request number: ${PR_NUMBER}"
+            exit 1
+          fi
+
+          pr_json="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+          author="$(jq -r '.user.login' <<<"$pr_json")"
+          state="$(jq -r '.state' <<<"$pr_json")"
+
+          if [ "$author" != "dependabot[bot]" ]; then
+            echo "Skipping #${PR_NUMBER}: author is ${author}, not dependabot[bot]."
+            exit 0
+          fi
+
+          if [ "$state" != "open" ]; then
+            echo "Skipping #${PR_NUMBER}: pull request is ${state}."
+            exit 0
+          fi
+
+          echo "Configuring Dependabot pull request #${PR_NUMBER}"
+
+          copilot_token="${COPILOT_GITHUB_TOKEN:-}"
+          if [ -z "$copilot_token" ]; then
+            copilot_token="$GH_TOKEN"
+            echo "COPILOT_GITHUB_TOKEN is not set; using GITHUB_TOKEN for Copilot requests."
+          else
+            echo "Using COPILOT_GITHUB_TOKEN for Copilot requests."
+          fi
+
+          has_login() {
+            local json="$1"
+            local jq_expr="$2"
+            local login="$3"
+            jq -e --arg login "$login" "$jq_expr" <<<"$json" >/dev/null
+          }
+
+          owner_review_present() {
+            local current reviews
+            current="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+            if has_login "$current" '.requested_reviewers[].login' "$OWNER_LOGIN"; then
+              return 0
+            fi
+            reviews="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
+            jq -e --arg login "$OWNER_LOGIN" '
+              [.[] | .user.login] | any(. == $login)
+            ' <<<"$reviews" >/dev/null
+          }
+
+          request_owner_review() {
+            if owner_review_present; then
+              echo "Review already requested from or submitted by ${OWNER_LOGIN}."
+              return 0
+            fi
+            gh api --method POST "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" \
+              -f "reviewers[]=${OWNER_LOGIN}" >/dev/null
+            echo "Requested review from ${OWNER_LOGIN}."
+          }
+
+          assign_owner() {
+            local current
+            current="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
+            if has_login "$current" '.assignees[].login' "$OWNER_LOGIN"; then
+              echo "${OWNER_LOGIN} is already assigned."
+              return 0
+            fi
+            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/assignees" \
+              -f "assignees[]=${OWNER_LOGIN}" >/dev/null
+            echo "Assigned ${OWNER_LOGIN}."
+          }
+
+          copilot_review_present() {
+            local current reviews
+            current="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")"
+            if jq -e '
+              [.requested_reviewers[]?.login]
+              | map(ascii_downcase)
+              | any(. == "copilot" or . == "copilot-pull-request-reviewer[bot]")
+            ' <<<"$current" >/dev/null; then
+              return 0
+            fi
+            reviews="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/reviews")"
+            jq -e '
+              [.[] | .user.login]
+              | map(ascii_downcase)
+              | any(. == "copilot" or . == "copilot-pull-request-reviewer[bot]")
+            ' <<<"$reviews" >/dev/null
+          }
+
+          request_copilot_review() {
+            if copilot_review_present; then
+              echo "Copilot review is already requested or submitted."
+              return 0
+            fi
+
+            if GH_TOKEN="$copilot_token" gh api --method POST \
+              -H "X-GitHub-Api-Version: 2026-03-10" \
+              "repos/${REPO}/pulls/${PR_NUMBER}/copilot-code-review" >/tmp/copilot-review.json 2>&1; then
+              echo "Requested Copilot code review."
+              return 0
+            fi
+
+            if grep -Eq '409|already pending' /tmp/copilot-review.json; then
+              echo "Copilot code review is already pending."
+              return 0
+            fi
+
+            echo "Dedicated Copilot review endpoint failed; falling back to requested_reviewers."
+            cat /tmp/copilot-review.json || true
+            if ! GH_TOKEN="$copilot_token" gh api --method POST \
+              "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" \
+              -f "reviewers[]=copilot-pull-request-reviewer[bot]" >/dev/null; then
+              return 1
+            fi
+            echo "Requested review from Copilot via requested_reviewers."
+          }
+
+          assign_copilot() {
+            local current payload
+            current="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
+            if jq -e '
+              [.assignees[]?.login]
+              | map(ascii_downcase)
+              | any(. == "copilot" or . == "copilot-swe-agent[bot]" or . == "copilot-swe-agent")
+            ' <<<"$current" >/dev/null; then
+              echo "Copilot is already assigned."
+              return 0
+            fi
+
+            payload="$(jq -n --arg repo "$REPO" '{
+              assignees: ["copilot-swe-agent[bot]"],
+              agent_assignment: {
+                target_repo: $repo,
+                base_branch: "master",
+                custom_instructions: "Review this Dependabot pull request. Do not change the dependency update unless a follow-up fix is required.",
+                custom_agent: "",
+                model: ""
+              }
+            }')"
+
+            GH_TOKEN="$copilot_token" gh api --method POST \
+              "repos/${REPO}/issues/${PR_NUMBER}/assignees" \
+              --input - <<<"$payload" >/dev/null
+            echo "Assigned Copilot."
+          }
+
+          request_owner_review
+          assign_owner
+
+          copilot_failed=0
+          if ! request_copilot_review; then
+            echo "::error::Failed to request a Copilot code review on #${PR_NUMBER}."
+            copilot_failed=1
+          fi
+          if ! assign_copilot; then
+            echo "::error::Failed to assign Copilot on #${PR_NUMBER}."
+            copilot_failed=1
+          fi
+
+          sleep 3
+
+          final_issue="$(gh api "repos/${REPO}/issues/${PR_NUMBER}")"
+
+          if ! owner_review_present; then
+            echo "::error::${OWNER_LOGIN} was not added as a reviewer on #${PR_NUMBER}."
+            exit 1
+          fi
+          if ! has_login "$final_issue" '.assignees[].login' "$OWNER_LOGIN"; then
+            echo "::error::${OWNER_LOGIN} was not added as an assignee on #${PR_NUMBER}."
+            exit 1
+          fi
+          if ! copilot_review_present; then
+            echo "::error::Copilot was not added as a reviewer on #${PR_NUMBER}."
+            copilot_failed=1
+          fi
+          if ! jq -e '
+            [.assignees[]?.login]
+            | map(ascii_downcase)
+            | any(. == "copilot" or . == "copilot-swe-agent[bot]" or . == "copilot-swe-agent")
+          ' <<<"$final_issue" >/dev/null; then
+            echo "::error::Copilot was not added as an assignee on #${PR_NUMBER}."
+            copilot_failed=1
+          fi
+
+          if [ "$copilot_failed" -ne 0 ]; then
+            echo "::error::Copilot reviewer/assignee setup needs a user PAT. Add the Actions secret COPILOT_GITHUB_TOKEN from an account with Copilot access, then re-run this workflow."
+            exit 1
+          fi
+
+          echo "Dependabot pull request #${PR_NUMBER} now has the requested reviewers and assignees."
